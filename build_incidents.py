@@ -54,6 +54,13 @@ COMPASS_BEARING: dict[str, int] = {
     "northWestBound": 315,
 }
 
+SEV_RANK: dict[str, int] = {
+    "CRITICAL": 4,
+    "HIGH": 3,
+    "MEDIUM": 2,
+    "LOW": 1,
+}
+
 DEFAULT_INTERVAL_SEC = 120
 DEFAULT_HEARTBEAT_SEC = 300
 DEFAULT_TTL_SEC = 900
@@ -164,19 +171,24 @@ def extract_location(rec: etree._Element) -> dict[str, Any] | None:
             if txt:
                 road_name = txt
             else:
-                val = next((v.text.strip() for v in el.iter() if local_name(v) == "value" and v.text and v.text.strip()), None)
+                val = next(
+                    (v.text.strip() for v in el.iter() if local_name(v) == "value" and v.text and v.text.strip()),
+                    None,
+                )
                 if val:
                     road_name = val
         elif ln == "name" and link_name is None:
             dtype = next((c.text.strip() for c in el if local_name(c) == "tpegDescriptorType" and c.text), "")
             if dtype == "linkName":
-                val = next((v.text.strip() for v in el.iter() if local_name(v) == "value" and v.text and v.text.strip()), None)
+                val = next(
+                    (v.text.strip() for v in el.iter() if local_name(v) == "value" and v.text and v.text.strip()),
+                    None,
+                )
                 if val:
                     link_name = val
 
     start = from_pt or single_pt or to_pt
     if start is None:
-        # Fallback: first coordinate pair anywhere in loc_root
         start = parse_point_coords(loc_root)
     if start is None:
         return None
@@ -186,7 +198,6 @@ def extract_location(rec: etree._Element) -> dict[str, Any] | None:
         if haversine_m(from_pt[0], from_pt[1], to_pt[0], to_pt[1]) > 20.0:
             end = to_pt
 
-    # Direction normalization
     raw_dir = dir_road or dir_rel
     if tpeg_dir == "bothWays" or raw_dir == "both":
         direction = "BOTH"
@@ -315,6 +326,31 @@ def classify_record(
     return None
 
 
+def deduplicate(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Deterministic order: highest severity, V16 first, lowest ID (keeps IDs stable across cycles)
+    ordered = sorted(
+        items,
+        key=lambda x: (-SEV_RANK.get(x["sev"], 0), -int(bool(x.get("v16"))), x["id"]),
+    )
+    seen: set[tuple[Any, ...]] = set()
+    out: list[dict[str, Any]] = []
+    for item in ordered:
+        key = (
+            item["src"],
+            item["type"],
+            round(item["lat"], 4),
+            round(item["lon"], 4),
+            round(item["eLat"], 4) if "eLat" in item else None,
+            round(item["eLon"], 4) if "eLon" in item else None,
+            item["dir"],
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
+
+
 def parse_feed(source: str, xml_bytes: bytes, now_ts: int) -> list[dict[str, Any]]:
     root = etree.fromstring(xml_bytes)
     results: list[dict[str, Any]] = []
@@ -386,7 +422,7 @@ def parse_feed(source: str, xml_bytes: bytes, now_ts: int) -> list[dict[str, Any
             item["expiresAt"] = end_ts
         results.append(item)
 
-    return results
+    return deduplicate(results)
 
 
 class IncidentWorker:
