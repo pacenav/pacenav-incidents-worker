@@ -1,0 +1,17 @@
+[Unit]
+Description=PaceNav Spain Live Incidents Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jose
+WorkingDirectory=/home/jose/pacenav-incidents-worker
+EnvironmentFile=/etc/pacenav-incidents.env
+ExecStart=/usr/bin/python3 /home/jose/pacenav-incidents-worker/build_incidents.py --interval 120 --heartbeat 300
+Restart=always
+RestartSec=15
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
