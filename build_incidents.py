@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 PaceNav live road incidents aggregator for Spain (DGT v3.7 + SCT + DT-GV).
-Runs 100% in RAM and publishes a compact gzipped JSON snapshot to Cloudflare R2.
+Publishes a compact gzipped snapshot (v1/es.json.gz) and a 7-day rolling
+status/metrics history (v1/history_es.json.gz) to Cloudflare R2.
 """
 
 from __future__ import annotations
@@ -61,10 +62,25 @@ SEV_RANK: dict[str, int] = {
     "LOW": 1,
 }
 
+INCIDENT_TYPES: tuple[str, ...] = (
+    "ACCIDENT",
+    "ROAD_CLOSED",
+    "STOPPED_VEHICLE",
+    "OBSTACLE",
+    "ROADWORKS",
+    "WEATHER",
+)
+
 DEFAULT_INTERVAL_SEC = 120
 DEFAULT_HEARTBEAT_SEC = 300
 DEFAULT_TTL_SEC = 900
 SOURCE_STALE_FALLBACK_SEC = 900
+
+HISTORY_SAMPLE_SEC = 300          # 1 sample every 5 min
+HISTORY_RETENTION_SEC = 7 * 86400 # 7 days (~2016 samples, ~20 KB gz)
+HISTORY_EVENTS_RETENTION_SEC = 14 * 86400
+HISTORY_MAX_EVENTS = 200
+GAP_EVENT_THRESHOLD_SEC = 600     # >10 min gap logged as WORKER outage
 
 
 def local_name(el: etree._Element) -> str:
@@ -327,7 +343,6 @@ def classify_record(
 
 
 def deduplicate(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    # Deterministic order: highest severity, V16 first, lowest ID (keeps IDs stable across cycles)
     ordered = sorted(
         items,
         key=lambda x: (-SEV_RANK.get(x["sev"], 0), -int(bool(x.get("v16"))), x["id"]),
@@ -360,7 +375,6 @@ def parse_feed(source: str, xml_bytes: bytes, now_ts: int) -> list[dict[str, Any
         if local_name(rec) != "situationRecord":
             continue
 
-        # Validity check
         validity_status = ""
         start_ts: int | None = None
         end_ts: int | None = None
@@ -425,13 +439,34 @@ def parse_feed(source: str, xml_bytes: bytes, now_ts: int) -> list[dict[str, Any
     return deduplicate(results)
 
 
+def empty_history() -> dict[str, Any]:
+    return {
+        "schemaVersion": 1,
+        "country": "ES",
+        "updatedAt": 0,
+        "sampleIntervalSec": HISTORY_SAMPLE_SEC,
+        "retentionSec": HISTORY_RETENTION_SEC,
+        "samples": [],
+        "events": [],
+        "sourceStates": {},
+    }
+
+
+def is_critical_incident(item: dict[str, Any]) -> bool:
+    return bool(item.get("v16")) or item.get("type") in (
+        "ACCIDENT",
+        "ROAD_CLOSED",
+        "STOPPED_VEHICLE",
+        "OBSTACLE",
+    )
+
+
 class IncidentWorker:
     def __init__(self, dry_run: bool = False) -> None:
         self.dry_run = dry_run
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": USER_AGENT})
 
-        # Per-source in-memory cache for resilience against transient single-feed outages
         self.source_cache: dict[str, tuple[int, list[dict[str, Any]]]] = {}
         self.last_incidents_hash: str | None = None
         self.last_upload_ts: int = 0
@@ -439,6 +474,13 @@ class IncidentWorker:
         self.s3 = None
         self.bucket = os.environ.get("R2_BUCKET", "nialva-data")
         self.object_key = os.environ.get("R2_OBJECT_KEY", "pacenav/incidents/v1/es.json.gz")
+        self.history_key = os.environ.get("R2_HISTORY_KEY", "pacenav/incidents/v1/history_es.json.gz")
+        default_history_file = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "history_es.json",
+        )
+        self.history_file = os.environ.get("HISTORY_STATE_FILE", default_history_file)
+
         if not dry_run:
             endpoint = os.environ.get("R2_ENDPOINT", "").strip()
             access_key = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
@@ -453,10 +495,214 @@ class IncidentWorker:
                 region_name="auto",
             )
 
-    def run_cycle(self, heartbeat_sec: int = DEFAULT_HEARTBEAT_SEC) -> None:
+        self.history = self._load_history()
+        self.last_history_sample_ts = (
+            self.history["samples"][-1]["t"] if self.history.get("samples") else 0
+        )
+
+    def _load_history(self) -> dict[str, Any]:
+        for path in (self.history_file, "/tmp/pacenav_history_es.json"):
+            if os.path.isfile(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                    if isinstance(data, dict) and isinstance(data.get("samples"), list):
+                        data.setdefault("events", [])
+                        data.setdefault("sourceStates", {})
+                        log.info(
+                            "Loaded local history from %s (%d samples, %d events)",
+                            path,
+                            len(data["samples"]),
+                            len(data["events"]),
+                        )
+                        return data
+                except Exception as exc:
+                    log.warning("Failed reading local history %s: %s", path, exc)
+
+        if not self.dry_run and self.s3 is not None:
+            try:
+                obj = self.s3.get_object(Bucket=self.bucket, Key=self.history_key)
+                raw = gzip.decompress(obj["Body"].read())
+                data = json.loads(raw.decode("utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("samples"), list):
+                    data.setdefault("events", [])
+                    data.setdefault("sourceStates", {})
+                    log.info(
+                        "Bootstrapped history from R2 (%d samples, %d events)",
+                        len(data["samples"]),
+                        len(data["events"]),
+                    )
+                    return data
+            except Exception as exc:
+                log.info("Starting fresh history (no existing R2 history: %s)", exc)
+
+        return empty_history()
+
+    def _save_history_local(self) -> None:
+        if self.dry_run:
+            return
+        payload = json.dumps(self.history, separators=(",", ":"), ensure_ascii=False)
+        for path in (self.history_file, "/tmp/pacenav_history_es.json"):
+            tmp_path = f"{path}.tmp"
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.replace(tmp_path, path)
+                return
+            except OSError as exc:
+                log.warning("Could not persist history to %s: %s", path, exc)
+
+    def _append_event(self, event: dict[str, Any]) -> None:
+        events: list[dict[str, Any]] = self.history.setdefault("events", [])
+        events.append(event)
+        cutoff = int(time.time()) - HISTORY_EVENTS_RETENTION_SEC
+        events[:] = [e for e in events if e.get("t", 0) >= cutoff][-HISTORY_MAX_EVENTS:]
+
+    def _record_and_maybe_upload_history(
+        self,
+        now_ts: int,
+        all_incidents: list[dict[str, Any]],
+        sources_meta: dict[str, Any],
+        source_diag: dict[str, tuple[str, str]],
+        force_sample: bool = False,
+    ) -> None:
+        samples: list[dict[str, Any]] = self.history.setdefault("samples", [])
+        source_states: dict[str, dict[str, Any]] = self.history.setdefault("sourceStates", {})
+        events_changed = False
+
+        # Detect downtime gap in the worker itself (e.g. RPi power loss / reboot / network cut)
+        prev_sample_t = samples[-1]["t"] if samples else 0
+        if prev_sample_t and (now_ts - prev_sample_t) > GAP_EVENT_THRESHOLD_SEC:
+            gap_sec = now_ts - prev_sample_t
+            self._append_event({
+                "t": prev_sample_t + DEFAULT_INTERVAL_SEC,
+                "src": "WORKER",
+                "kind": "DOWN",
+                "msg": f"Sin publicaciones desde {datetime.fromtimestamp(prev_sample_t, tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+            })
+            self._append_event({
+                "t": now_ts,
+                "src": "WORKER",
+                "kind": "UP",
+                "durationSec": gap_sec,
+                "msg": "Worker reanudado tras corte",
+            })
+            events_changed = True
+            log.warning("Detected worker gap of %ds since %d", gap_sec, prev_sample_t)
+
+        # Detect per-source state transitions (OK / DEGRADED / DOWN)
+        for src, (new_state, detail_msg) in source_diag.items():
+            prev_entry = source_states.get(src)
+            prev_state = prev_entry.get("state") if isinstance(prev_entry, dict) else None
+            since_ts = prev_entry.get("since", now_ts) if isinstance(prev_entry, dict) else now_ts
+
+            if prev_state is None:
+                if new_state != "OK":
+                    self._append_event({
+                        "t": now_ts,
+                        "src": src,
+                        "kind": new_state,
+                        "msg": detail_msg[:180],
+                    })
+                    events_changed = True
+                source_states[src] = {"state": new_state, "since": now_ts}
+            elif new_state != prev_state:
+                if new_state == "OK":
+                    self._append_event({
+                        "t": now_ts,
+                        "src": src,
+                        "kind": "UP",
+                        "durationSec": max(0, now_ts - since_ts),
+                        "msg": detail_msg[:180],
+                    })
+                    source_states[src] = {"state": "OK", "since": now_ts}
+                else:
+                    self._append_event({
+                        "t": now_ts,
+                        "src": src,
+                        "kind": new_state,
+                        "msg": detail_msg[:180],
+                    })
+                    keep_since = since_ts if prev_state != "OK" else now_ts
+                    source_states[src] = {"state": new_state, "since": keep_since}
+                events_changed = True
+
+        sample_due = (
+            force_sample
+            or not samples
+            or (now_ts - self.last_history_sample_ts) >= HISTORY_SAMPLE_SEC
+        )
+        if not sample_due and not events_changed:
+            return
+
+        if sample_due:
+            by_type = {t: 0 for t in INCIDENT_TYPES}
+            v16_count = 0
+            crit_count = 0
+            for item in all_incidents:
+                itype = item["type"]
+                if itype in by_type:
+                    by_type[itype] += 1
+                if item.get("v16"):
+                    v16_count += 1
+                if is_critical_incident(item):
+                    crit_count += 1
+
+            src_summary: dict[str, Any] = {}
+            for src in FEEDS:
+                meta = sources_meta.get(src, {})
+                diag_state = source_diag.get(src, ("DOWN", ""))[0]
+                code = 1 if diag_state == "OK" else (2 if diag_state == "DEGRADED" else 0)
+                src_summary[src] = {
+                    "s": code,
+                    "c": meta.get("count", 0),
+                    "v16": meta.get("v16", 0),
+                }
+
+            samples.append({
+                "t": now_ts,
+                "total": len(all_incidents),
+                "crit": crit_count,
+                "v16": v16_count,
+                "types": by_type,
+                "sources": src_summary,
+            })
+            cutoff = now_ts - HISTORY_RETENTION_SEC
+            samples[:] = [s for s in samples if s.get("t", 0) >= cutoff]
+            self.last_history_sample_ts = now_ts
+
+        self.history["updatedAt"] = now_ts
+        self.history["sampleIntervalSec"] = HISTORY_SAMPLE_SEC
+        self.history["retentionSec"] = HISTORY_RETENTION_SEC
+
+        if self.dry_run:
+            return
+
+        self._save_history_local()
+        assert self.s3 is not None
+        raw_hist = json.dumps(self.history, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        gz_hist = gzip.compress(raw_hist, compresslevel=6)
+        self.s3.put_object(
+            Bucket=self.bucket,
+            Key=self.history_key,
+            Body=gz_hist,
+            ContentType="application/gzip",
+            CacheControl="public, max-age=60",
+        )
+        log.info(
+            "Uploaded s3://%s/%s (%d bytes | samples=%d | events=%d)",
+            self.bucket,
+            self.history_key,
+            len(gz_hist),
+            len(samples),
+            len(self.history.get("events", [])),
+        )
+
+    def run_cycle(self, heartbeat_sec: int = DEFAULT_HEARTBEAT_SEC, force_history: bool = False) -> None:
         t0 = time.monotonic()
         now_ts = int(time.time())
         sources_meta: dict[str, Any] = {}
+        source_diag: dict[str, tuple[str, str]] = {}
         all_incidents: list[dict[str, Any]] = []
         any_ok = False
 
@@ -473,9 +719,11 @@ class IncidentWorker:
                     "count": len(items),
                     "v16": sum(1 for x in items if x.get("v16")),
                 }
+                source_diag[src] = ("OK", f"Recuperado ({len(items)} incidencias)")
                 all_incidents.extend(items)
             except Exception as exc:
                 log.warning("Feed %s failed: %s", src, exc)
+                err_txt = str(exc)
                 cached = self.source_cache.get(src)
                 if cached and (now_ts - cached[0]) <= SOURCE_STALE_FALLBACK_SEC:
                     cached_ts, cached_items = cached
@@ -490,12 +738,21 @@ class IncidentWorker:
                         "count": len(fresh_items),
                         "v16": sum(1 for x in fresh_items if x.get("v16")),
                     }
+                    source_diag[src] = ("DEGRADED", f"Usando caché por error: {err_txt}")
                     all_incidents.extend(fresh_items)
                 else:
                     sources_meta[src] = {"ok": False, "count": 0, "v16": 0}
+                    source_diag[src] = ("DOWN", f"Caído sin caché: {err_txt}")
 
         if not any_ok and not all_incidents:
-            log.error("All feeds failed and no fresh cache available; skipping upload")
+            log.error("All feeds failed and no fresh cache available; skipping snapshot upload (updating history)")
+            self._record_and_maybe_upload_history(
+                now_ts=now_ts,
+                all_incidents=[],
+                sources_meta=sources_meta,
+                source_diag=source_diag,
+                force_sample=force_history,
+            )
             return
 
         all_incidents.sort(key=lambda x: x["id"])
@@ -535,26 +792,33 @@ class IncidentWorker:
 
         changed = inc_hash != self.last_incidents_hash
         heartbeat_due = (now_ts - self.last_upload_ts) >= heartbeat_sec
-        if not changed and not heartbeat_due:
+        if changed or heartbeat_due:
+            assert self.s3 is not None
+            self.s3.put_object(
+                Bucket=self.bucket,
+                Key=self.object_key,
+                Body=gz_bytes,
+                ContentType="application/gzip",
+                CacheControl="public, max-age=60",
+            )
+            self.last_incidents_hash = inc_hash
+            self.last_upload_ts = now_ts
+            log.info(
+                "Uploaded s3://%s/%s (%d bytes, reason=%s)",
+                self.bucket,
+                self.object_key,
+                len(gz_bytes),
+                "changed" if changed else "heartbeat",
+            )
+        else:
             log.info("No changes and heartbeat not due; skipping R2 PUT")
-            return
 
-        assert self.s3 is not None
-        self.s3.put_object(
-            Bucket=self.bucket,
-            Key=self.object_key,
-            Body=gz_bytes,
-            ContentType="application/gzip",
-            CacheControl="public, max-age=60",
-        )
-        self.last_incidents_hash = inc_hash
-        self.last_upload_ts = now_ts
-        log.info(
-            "Uploaded s3://%s/%s (%d bytes, reason=%s)",
-            self.bucket,
-            self.object_key,
-            len(gz_bytes),
-            "changed" if changed else "heartbeat",
+        self._record_and_maybe_upload_history(
+            now_ts=now_ts,
+            all_incidents=all_incidents,
+            sources_meta=sources_meta,
+            source_diag=source_diag,
+            force_sample=force_history,
         )
 
 
@@ -569,7 +833,7 @@ def main() -> int:
     worker = IncidentWorker(dry_run=args.dry_run)
 
     if args.once or args.dry_run:
-        worker.run_cycle(heartbeat_sec=args.heartbeat)
+        worker.run_cycle(heartbeat_sec=args.heartbeat, force_history=True)
         return 0
 
     running = True
